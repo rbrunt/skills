@@ -23,7 +23,7 @@ Present these sections, short and in the user's words:
 
   *Form* is example, table row, property or snapshot (see [data.md](data.md)). Cover the happy path, boundaries (empty, one, limit, limit + 1), invalid input, and failures at the edge (timeout, error response, duplicate delivery). For a bug fix, case 1 reproduces the bug.
 - **Doubles**: each dependency the tests cross, marked real, fake or mock. Where the choice is a trade-off, list the options with speed, fidelity and setup cost, and recommend one (see [doubles.md](doubles.md)).
-- **Approved set**: the test files that become the locked outer tests.
+- **Approved set**: the test files that hold the approved outer tests.
 - **Out of scope**: what goes untested, and why.
 
 **Gate:** stop and wait. The plan is approved when the user has accepted the case table, the seam and the doubles. Fold each change they ask for into the plan and show the changed rows.
@@ -33,7 +33,7 @@ Present these sections, short and in the user's words:
 1. Write every approved case at the outer seam, in one batch.
 2. Run them. Each new test is red for the reason its row expects: an assertion about missing or wrong behaviour. An import error, syntax error or missing fixture is a broken harness, not red: add the minimal signature or stub so the test reaches its assertion, then run again.
 3. Show the user the failing summary.
-4. Commit the tests on their own, so later changes to them stand out in review. If the repo uses the locking hook, add their paths to `.claude/locked-tests` (see [locking.md](locking.md)).
+4. Commit the tests on their own, so later changes to them stand out in review.
 
 **Gate:** every approved case exists and is red for its expected reason.
 
