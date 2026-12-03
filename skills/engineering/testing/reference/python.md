@@ -30,6 +30,7 @@ Offer each preset to the user before changing their config.
 <skill-dir>/scripts/testsmells tests/                        # smell candidates; --help for options
 pytest --cov --cov-branch --cov-report=xml --cov-report=term-missing
 diff-cover coverage.xml --compare-branch=origin/main         # changed lines left uncovered
+ruff check --select C901 --output-format concise .          # branch-heavy functions
 ```
 
 `testsmells` needs to know which top-level packages are the project's own to flag patches of them (`T006`). It guesses from `src/` and the repo root; pass `--internal PKG` when it guesses wrong.

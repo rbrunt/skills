@@ -28,6 +28,7 @@ Offer each preset to the user before changing their config.
 npx vitest run --coverage --coverage.provider=v8 --coverage.reporter=lcov
 diff-cover coverage/lcov.info --compare-branch=origin/main   # changed lines left uncovered
 npx stryker run --mutate "src/pricing.ts,src/cart.ts"         # mutate only the files under review
+npx eslint --rule "complexity: [warn, 10]" src/               # branch-heavy functions
 ```
 
 `diff-cover` is a Python tool (`uvx diff-cover`); it reads lcov as well as Cobertura.
