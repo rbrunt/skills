@@ -438,7 +438,7 @@ class StorymapTests(unittest.TestCase):
         linked = self.invoke("link", self.path)
         self.assertEqual(linked.exit_code, 0, linked.output)
         url = linked.output.strip()
-        self.assertTrue(url.startswith("https://user-story-map.richardbrunt.co.uk/#map="))
+        self.assertTrue(url.startswith("https://user-story-map.richardbrunt.co.uk/?view#map="))
         expected = copy.deepcopy(self.original)
         for card in expected["cards"].values():
             card.setdefault("status", "todo")

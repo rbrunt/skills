@@ -15,7 +15,7 @@ review the outline with `show` after each accepted batch of changes.
 Typical loop:
   storymap edit map.json set-card share-link --title 'Share a private link'
   storymap show map.json                 # outline: milestone > step > cards
-  storymap link map.json                 # share link that imports into the app
+  storymap link map.json                 # view-only share link
   storymap check map.json                # validate a new or externally edited map
   storymap open-link URL -o map.json      # decode a share link back into a file
 
@@ -240,7 +240,7 @@ def outline(m: StoryMap, milestone: str | None) -> str:
 def encode_link(m: StoryMap) -> str:
     c = zlib.compressobj(9, zlib.DEFLATED, -15)
     raw = c.compress(json.dumps(to_json(m), ensure_ascii=False).encode()) + c.flush()
-    return f"{APP_URL}#map={base64.urlsafe_b64encode(raw).decode().rstrip('=')}"
+    return f"{APP_URL}?view#map={base64.urlsafe_b64encode(raw).decode().rstrip('=')}"
 
 
 def decode_link(url: str) -> object:
@@ -468,7 +468,7 @@ def show(file: Path, milestone: str | None) -> None:
 @cli.command()
 @click.argument("file", type=click.Path(path_type=Path))
 def link(file: Path) -> None:
-    """Print a share link for FILE. Opening it imports the map into the app as a new map."""
+    """Print a view-only share link for FILE. Nothing is saved; the app offers an editable copy."""
     url = encode_link(load(file))
     click.echo(url)
     if len(url) > MAX_LINK_LENGTH:
