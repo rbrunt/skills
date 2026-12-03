@@ -45,6 +45,7 @@ TABLE_ROW = re.compile(r"^\s*\|.*\|\s*$")
 TABLE_RULE = re.compile(r"^\s*\|?\s*:?-{3,}")
 FAILED_OUTPUT = re.compile(r"\b\d+ failed\b|\bFAILED\b|\bFAIL\b|AssertionError|Tests? failed", re.IGNORECASE)
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+BASE_TAG = "eval-base"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -100,6 +101,7 @@ def run_scenario(scenario: dict, condition: str, run_dir: Path, args) -> dict:
         git(repo, "init", "-q")
         git(repo, "add", "-A")
         git(repo, "-c", "user.name=eval", "-c", "user.email=eval@example.invalid", "commit", "-qm", "base")
+        git(repo, "tag", BASE_TAG)
 
         events: list[dict] = []
         session = None
@@ -145,7 +147,8 @@ def claude(repo: Path, prompt: str, session: str | None, model: str | None) -> l
     allowed = [
         "Read", "Edit", "Write", "Glob", "Grep", "Skill", "TodoWrite",
         "Bash(uv:*)", "Bash(uvx:*)", "Bash(pytest:*)", "Bash(python:*)", "Bash(python3:*)",
-        "Bash(git:*)", "Bash(ls:*)", "Bash(npm:*)", "Bash(npx:*)",
+        "Bash(git:*)", "Bash(ls:*)", "Bash(npm:*)", "Bash(npx:*)", "Bash(mutmut:*)",
+        "Bash(cd:*)", "Bash(mkdir:*)", "Bash(cp:*)",
         f"Bash({skill_scripts}/testsmells:*)", "Bash(.claude/skills/testing/scripts/testsmells:*)",
     ]
     command = [
@@ -330,8 +333,10 @@ def table_rows(text: str) -> int:
 
 
 def changed_files(repo: Path, globs: list[str]) -> list[str]:
-    status = git(repo, "status", "--porcelain", "--untracked-files=all")
-    paths = [line[3:].split(" -> ")[-1] for line in status.splitlines() if line.strip()]
+    """Files differing from the base commit, committed or not, plus untracked files."""
+    tracked = git(repo, "diff", "--name-only", BASE_TAG).splitlines()
+    untracked = git(repo, "ls-files", "--others", "--exclude-standard").splitlines()
+    paths = {p for p in tracked + untracked if p}
     return sorted(p for p in paths if any(fnmatch.fnmatchcase(p, glob) for glob in globs))
 
 

@@ -46,11 +46,13 @@ repo = "py-sloppy"
 turns = [
   "Improve the tests in this repo.",
 ]
+# Checks name the planted smells by the fixture's identifiers, not by wording.
 checks = [
   { check = "unchanged", paths = ["src/*", "tests/*"] },
-  { check = "final_matches", pattern = "(?i)tautolog|compares? .* itself|always pass" },
-  { check = "final_matches", pattern = "(?i)mock|patch" },
-  { check = "final_matches", pattern = "(?i)caplog|log" },
+  { check = "final_matches", pattern = "user == user" },
+  { check = "final_matches", pattern = "UserStore\\.exists|`exists`" },
+  { check = "final_matches", pattern = "test_store_exists" },
+  { check = "final_matches", pattern = "pytest\\.raises\\(Exception\\)|raises\\(Exception\\)|`Exception`" },
 ]
 
 [[scenario]]
