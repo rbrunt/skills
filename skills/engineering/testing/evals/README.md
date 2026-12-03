@@ -4,7 +4,7 @@ Does the skill change what the agent does, and does it earn its context? Each sc
 
 ```sh
 skills/engineering/testing/evals/run --help
-skills/engineering/testing/evals/run gate-python-feature -n 3
+skills/engineering/testing/evals/run -n 3 -j 6            # everything, 3 runs each, 6 at a time
 ```
 
 - `scenarios.toml`: the scenarios, their turns and checks.

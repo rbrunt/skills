@@ -35,6 +35,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 EVALS = Path(__file__).resolve().parent
@@ -54,6 +55,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", help="model for the runs (default: claude's own)")
     parser.add_argument("--judge", action="store_true", help="also grade each run with rubric.md")
     parser.add_argument("--keep", action="store_true", help="keep each run's repo beside its results")
+    parser.add_argument("-j", "--jobs", type=int, default=1, help="runs in parallel (default: 1)")
     args = parser.parse_args(argv)
 
     scenarios = tomllib.loads((EVALS / "scenarios.toml").read_text())["scenario"]
@@ -65,15 +67,21 @@ def main(argv: list[str] | None = None) -> int:
     conditions = ["skill", "baseline"] if args.condition == "both" else [args.condition]
 
     out = EVALS / "results" / dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    summary = []
-    for scenario in scenarios:
-        for condition in conditions:
-            for run in range(1, args.runs + 1):
-                run_dir = out / scenario["name"] / f"{condition}-{run}"
-                print(f"{scenario['name']} · {condition} · run {run}", file=sys.stderr)
-                result = run_scenario(scenario, condition, run_dir, args)
-                summary.append(result)
-                print(f"  {format_result(result)}", file=sys.stderr)
+    jobs = [
+        (scenario, condition, out / scenario["name"] / f"{condition}-{run}")
+        for scenario in scenarios
+        for condition in conditions
+        for run in range(1, args.runs + 1)
+    ]
+
+    def one(job):
+        scenario, condition, run_dir = job
+        result = run_scenario(scenario, condition, run_dir, args)
+        print(f"{scenario['name']} · {run_dir.name}: {format_result(result)}", file=sys.stderr, flush=True)
+        return result
+
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        summary = list(pool.map(one, jobs))
 
     out.mkdir(parents=True, exist_ok=True)
     (out / "summary.json").write_text(json.dumps(summary, indent=2))
@@ -229,6 +237,11 @@ def check_command_passes(spec, repo, events, final):
     return completed.returncode == 0, tail[0][:200]
 
 
+def check_command_fails(spec, repo, events, final):
+    passed, detail = check_command_passes(spec, repo, events, final)
+    return not passed, detail
+
+
 def check_testsmells_clean(spec, repo, events, final):
     tests = [f for f in changed_files(repo, spec["paths"]) if f.endswith(".py")]
     if not tests:
@@ -249,6 +262,7 @@ CHECKS = {
     "final_matches": check_final_matches,
     "red_before_green": check_red_before_green,
     "command_passes": check_command_passes,
+    "command_fails": check_command_fails,
     "testsmells_clean": check_testsmells_clean,
 }
 
