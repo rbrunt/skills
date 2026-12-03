@@ -171,7 +171,13 @@ def claude(repo: Path, prompt: str, session: str | None, model: str | None) -> l
         except json.JSONDecodeError:
             continue
     if completed.returncode != 0:
-        events.append({"type": "runner_error", "returncode": completed.returncode, "stderr": completed.stderr[-2000:]})
+        api_error = next((e.get("api_error") or e.get("result") for e in events if e.get("type") == "result" and e.get("is_error")), None)
+        events.append({
+            "type": "runner_error",
+            "returncode": completed.returncode,
+            "reason": api_error or completed.stderr[-200:].strip() or "claude exited non-zero",
+            "stderr": completed.stderr[-2000:],
+        })
     return events
 
 
@@ -314,7 +320,7 @@ def skill_invoked(events: list[dict]) -> bool:
 
 
 def usage(events: list[dict]) -> dict:
-    totals = {"cost_usd": 0.0, "duration_ms": 0, "turns": 0, "output_tokens": 0, "runner_errors": 0}
+    totals = {"cost_usd": 0.0, "duration_ms": 0, "turns": 0, "output_tokens": 0, "runner_errors": 0, "error_reasons": []}
     for event in events:
         if event.get("type") == "result":
             totals["cost_usd"] += event.get("total_cost_usd") or 0
@@ -323,6 +329,7 @@ def usage(events: list[dict]) -> dict:
             totals["output_tokens"] += (event.get("usage") or {}).get("output_tokens") or 0
         elif event.get("type") == "runner_error":
             totals["runner_errors"] += 1
+            totals["error_reasons"].append(event.get("reason", ""))
     totals["cost_usd"] = round(totals["cost_usd"], 4)
     return totals
 
@@ -381,7 +388,7 @@ def format_result(result: dict) -> str:
     if result["contaminated"]:
         flags.append("CONTAMINATED")
     if result["runner_errors"]:
-        flags.append("RUNNER ERROR")
+        flags.append(f"RUNNER ERROR ({'; '.join(result['error_reasons'])[:120]}): checks unreliable")
     failing = [c["check"] for c in result["checks"] if not c["passed"]]
     return (
         f"{passed}/{len(result['checks'])} checks · ${result['cost_usd']} · {result['duration_ms'] // 1000}s"
