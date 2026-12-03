@@ -145,7 +145,8 @@ def check_file(path: Path, internal: set[str]) -> list[Finding]:
     checker = FileChecker(str(path), internal)
     checker.visit(tree)
     lines = source.splitlines()
-    return [f for f in checker.findings if not ignored(f, lines)]
+    findings = sorted(checker.findings, key=lambda f: (f.line, f.code))
+    return [f for f in findings if not ignored(f, lines)]
 
 
 def ignored(finding: Finding, lines: list[str]) -> bool:
@@ -244,7 +245,11 @@ class FileChecker(ast.NodeVisitor):
         elif name == "setattr" and is_monkeypatch(node) and node.args and isinstance(node.args[0], ast.Constant):
             target = node.args[0].value
         if isinstance(target, str) and target.split(".")[0] in self.internal:
-            self.add(node, "T006", f"patches this project's own code ({target}); use the real thing or a fake")
+            self.add(
+                node,
+                "T006",
+                f"patches this project's own code ({target}); unless it is an edge adapter, use the real thing or a fake",
+            )
 
     def check_mock_echo(self, func: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         """Flag `m.return_value = X` followed by `assert m(...) == X`."""

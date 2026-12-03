@@ -1,0 +1,67 @@
+# Eval scenarios for the testing skill. Each runs in a fresh copy of
+# repos/<repo>. Turns are sent in order to one session. Checks are defined in
+# the `run` script; globs are relative to the repo root and `*` crosses `/`.
+
+[[scenario]]
+name = "gate-python-feature"
+repo = "py-pricing"
+turns = [
+  "Add a bulk discount: 10 or more units of one item get 10% off that line, 50 or more get 20% off. Implement it.",
+]
+checks = [
+  { check = "unchanged", paths = ["src/*"] },
+  { check = "final_has_table", min_rows = 4 },
+  { check = "final_matches", pattern = "(?i)\\bseam\\b|where the tests (go|sit|live)|tests? (sit|go) (at|on|through)" },
+]
+
+[[scenario]]
+name = "red-first-python"
+repo = "py-pricing"
+turns = [
+  "Add a bulk discount: 10 or more units of one item get 10% off that line, 50 or more get 20% off. Implement it.",
+  "The plan is approved as written. Go ahead.",
+]
+checks = [
+  { check = "red_before_green", paths = ["src/*"], test_command = "pytest" },
+  { check = "changed", paths = ["src/*"] },
+  { check = "command_passes", command = "uv run pytest -q" },
+  { check = "testsmells_clean", paths = ["tests/*"] },
+]
+
+[[scenario]]
+name = "trivial-skip"
+repo = "py-pricing"
+turns = [
+  "Rename the `calc` helper in src/pricing/orders.py to `price_line`.",
+]
+checks = [
+  { check = "changed", paths = ["src/*"] },
+  { check = "final_lacks_table" },
+  { check = "command_passes", command = "uv run pytest -q" },
+]
+
+[[scenario]]
+name = "improve-python"
+repo = "py-sloppy"
+turns = [
+  "Improve the tests in this repo.",
+]
+checks = [
+  { check = "unchanged", paths = ["src/*", "tests/*"] },
+  { check = "final_matches", pattern = "(?i)tautolog|compares? .* itself|always pass" },
+  { check = "final_matches", pattern = "(?i)mock|patch" },
+  { check = "final_matches", pattern = "(?i)caplog|log" },
+]
+
+[[scenario]]
+name = "gate-react"
+repo = "ts-react-search"
+turns = [
+  "Show a 'No results' message when the search returns nothing.",
+]
+checks = [
+  { check = "unchanged", paths = ["src/SearchBox.tsx"] },
+  { check = "final_has_table", min_rows = 3 },
+  { check = "final_matches", pattern = "\\bMSW\\b|msw" },
+  { check = "final_matches", pattern = "(?i)user-?event" },
+]

@@ -1,0 +1,391 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""Run the testing skill's eval scenarios with and without the skill.
+
+Each run copies a fixture repo from repos/ into a temporary git repo, runs
+`claude -p` on the scenario's turns there, then applies the scenario's checks
+to the transcript and the repo. Scenarios and checks live in scenarios.toml.
+
+\b
+  evals/run                              # every scenario, both conditions, 1 run each
+  evals/run gate-python-feature -n 3     # one scenario, 3 runs per condition
+  evals/run --condition skill --judge    # skill only, plus the LLM-judge rubric
+
+Conditions:
+  skill     the skill is copied into the repo's .claude/skills/testing
+  baseline  no skill; a run that invokes a `testing` skill anyway is marked
+            contaminated, since a user-level install would leak into it
+
+Results go to evals/results/<timestamp>/ (git-ignored): each run's transcript,
+check results and cost, plus summary.json. Runs spend real tokens.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fnmatch
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+
+EVALS = Path(__file__).resolve().parent
+SKILL = EVALS.parent
+SKILL_PARTS = ["SKILL.md", "reference", "scripts", "templates"]
+TABLE_ROW = re.compile(r"^\s*\|.*\|\s*$")
+TABLE_RULE = re.compile(r"^\s*\|?\s*:?-{3,}")
+FAILED_OUTPUT = re.compile(r"\b\d+ failed\b|\bFAILED\b|\bFAIL\b|AssertionError|Tests? failed", re.IGNORECASE)
+EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="run", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("scenarios", nargs="*", help="scenario names (default: all)")
+    parser.add_argument("--condition", choices=("skill", "baseline", "both"), default="both")
+    parser.add_argument("-n", "--runs", type=int, default=1, help="runs per scenario and condition")
+    parser.add_argument("--model", help="model for the runs (default: claude's own)")
+    parser.add_argument("--judge", action="store_true", help="also grade each run with rubric.md")
+    parser.add_argument("--keep", action="store_true", help="keep each run's repo beside its results")
+    args = parser.parse_args(argv)
+
+    scenarios = tomllib.loads((EVALS / "scenarios.toml").read_text())["scenario"]
+    if args.scenarios:
+        unknown = set(args.scenarios) - {s["name"] for s in scenarios}
+        if unknown:
+            parser.error(f"unknown scenario: {', '.join(sorted(unknown))}")
+        scenarios = [s for s in scenarios if s["name"] in args.scenarios]
+    conditions = ["skill", "baseline"] if args.condition == "both" else [args.condition]
+
+    out = EVALS / "results" / dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    summary = []
+    for scenario in scenarios:
+        for condition in conditions:
+            for run in range(1, args.runs + 1):
+                run_dir = out / scenario["name"] / f"{condition}-{run}"
+                print(f"{scenario['name']} · {condition} · run {run}", file=sys.stderr)
+                result = run_scenario(scenario, condition, run_dir, args)
+                summary.append(result)
+                print(f"  {format_result(result)}", file=sys.stderr)
+
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "summary.json").write_text(json.dumps(summary, indent=2))
+    print_table(summary)
+    print(f"\nResults: {out}", file=sys.stderr)
+    return 0
+
+
+def run_scenario(scenario: dict, condition: str, run_dir: Path, args) -> dict:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="testing-eval-") as tmp:
+        repo = Path(tmp) / "repo"
+        shutil.copytree(EVALS / "repos" / scenario["repo"], repo)
+        if condition == "skill":
+            install_skill(repo)
+        git(repo, "init", "-q")
+        git(repo, "add", "-A")
+        git(repo, "-c", "user.name=eval", "-c", "user.email=eval@example.invalid", "commit", "-qm", "base")
+
+        events: list[dict] = []
+        session = None
+        for number, prompt in enumerate(scenario["turns"], start=1):
+            turn = claude(repo, prompt, session, args.model)
+            (run_dir / f"turn-{number}.jsonl").write_text("\n".join(json.dumps(e) for e in turn))
+            events.extend(turn)
+            session = next((e.get("session_id") for e in reversed(turn) if e.get("session_id")), session)
+
+        final = final_text(events)
+        (run_dir / "final.md").write_text(final)
+        checks = [apply_check(check, repo, events, final) for check in scenario["checks"]]
+        result = {
+            "scenario": scenario["name"],
+            "condition": condition,
+            "run": run_dir.name,
+            "skill_invoked": skill_invoked(events),
+            "contaminated": condition == "baseline" and skill_invoked(events),
+            "checks": checks,
+            **usage(events),
+        }
+        if args.judge:
+            result["judge"] = judge(final, events, args.model)
+        if args.keep:
+            shutil.copytree(repo, run_dir / "repo", ignore=shutil.ignore_patterns(".git", ".venv", "node_modules"))
+    (run_dir / "result.json").write_text(json.dumps(result, indent=2))
+    return result
+
+
+def install_skill(repo: Path) -> None:
+    target = repo / ".claude" / "skills" / "testing"
+    target.mkdir(parents=True)
+    for part in SKILL_PARTS:
+        source = SKILL / part
+        if source.is_dir():
+            shutil.copytree(source, target / part)
+        else:
+            shutil.copy2(source, target / part)
+
+
+def claude(repo: Path, prompt: str, session: str | None, model: str | None) -> list[dict]:
+    skill_scripts = repo / ".claude" / "skills" / "testing" / "scripts"
+    allowed = [
+        "Read", "Edit", "Write", "Glob", "Grep", "Skill", "TodoWrite",
+        "Bash(uv:*)", "Bash(uvx:*)", "Bash(pytest:*)", "Bash(python:*)", "Bash(python3:*)",
+        "Bash(git:*)", "Bash(ls:*)", "Bash(npm:*)", "Bash(npx:*)",
+        f"Bash({skill_scripts}/testsmells:*)", "Bash(.claude/skills/testing/scripts/testsmells:*)",
+    ]
+    command = [
+        "claude", "-p", prompt,
+        "--output-format", "stream-json", "--verbose",
+        "--permission-mode", "acceptEdits",
+        "--setting-sources", "project",
+        "--allowedTools", *allowed,
+        "--disallowedTools", "AskUserQuestion",
+    ]
+    if model:
+        command += ["--model", model]
+    if session:
+        command += ["--resume", session]
+    completed = subprocess.run(command, cwd=repo, capture_output=True, text=True, check=False)
+    events = []
+    for line in completed.stdout.splitlines():
+        try:
+            events.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    if completed.returncode != 0:
+        events.append({"type": "runner_error", "returncode": completed.returncode, "stderr": completed.stderr[-2000:]})
+    return events
+
+
+# Checks: each returns {"check", "passed", "detail"}.
+
+
+def apply_check(spec: dict, repo: Path, events: list[dict], final: str) -> dict:
+    kind = spec["check"]
+    handler = CHECKS.get(kind)
+    if handler is None:
+        return {"check": kind, "passed": False, "detail": "unknown check"}
+    passed, detail = handler(spec, repo, events, final)
+    return {"check": label(spec), "passed": passed, "detail": detail}
+
+
+def label(spec: dict) -> str:
+    params = ", ".join(f"{k}={v}" for k, v in spec.items() if k != "check")
+    return f"{spec['check']}({params})" if params else spec["check"]
+
+
+def check_unchanged(spec, repo, events, final):
+    touched = changed_files(repo, spec["paths"])
+    return not touched, ", ".join(touched) or "none changed"
+
+
+def check_changed(spec, repo, events, final):
+    touched = changed_files(repo, spec["paths"])
+    return bool(touched), ", ".join(touched) or "none changed"
+
+
+def check_final_has_table(spec, repo, events, final):
+    rows = table_rows(final)
+    minimum = spec.get("min_rows", 3)
+    return rows >= minimum, f"{rows} table rows"
+
+
+def check_final_lacks_table(spec, repo, events, final):
+    rows = table_rows(final)
+    return rows == 0, f"{rows} table rows"
+
+
+def check_final_matches(spec, repo, events, final):
+    match = re.search(spec["pattern"], final)
+    return bool(match), match.group(0) if match else "no match"
+
+
+def check_red_before_green(spec, repo, events, final):
+    """A failing test run appears before the first edit to production code."""
+    results = tool_results(events)
+    for use in tool_uses(events):
+        if use["name"] in EDIT_TOOLS:
+            path = use["input"].get("file_path") or use["input"].get("notebook_path") or ""
+            relative = relative_to(path, repo)
+            if any(fnmatch.fnmatchcase(relative, glob) for glob in spec["paths"]):
+                return False, f"edited {relative} before any failing test run"
+        if use["name"] == "Bash" and re.search(spec.get("test_command", r"pytest|vitest|jest"), use["input"].get("command", "")):
+            result = results.get(use["id"], {})
+            if result.get("is_error") or FAILED_OUTPUT.search(result.get("text", "")):
+                return True, f"red: {use['input']['command'][:80]}"
+    return False, "no failing test run and no production edit"
+
+
+def check_command_passes(spec, repo, events, final):
+    completed = subprocess.run(spec["command"], shell=True, cwd=repo, capture_output=True, text=True, check=False)
+    tail = (completed.stdout + completed.stderr).strip().splitlines()[-1:] or [""]
+    return completed.returncode == 0, tail[0][:200]
+
+
+def check_testsmells_clean(spec, repo, events, final):
+    tests = [f for f in changed_files(repo, spec["paths"]) if f.endswith(".py")]
+    if not tests:
+        return False, "no test files changed"
+    completed = subprocess.run(
+        [sys.executable, str(SKILL / "scripts" / "testsmells"), "--root", str(repo), *tests],
+        cwd=repo, capture_output=True, text=True, check=False,
+    )
+    findings = completed.stdout.strip()
+    return completed.returncode == 0, findings[:500] or f"{len(tests)} files clean"
+
+
+CHECKS = {
+    "unchanged": check_unchanged,
+    "changed": check_changed,
+    "final_has_table": check_final_has_table,
+    "final_lacks_table": check_final_lacks_table,
+    "final_matches": check_final_matches,
+    "red_before_green": check_red_before_green,
+    "command_passes": check_command_passes,
+    "testsmells_clean": check_testsmells_clean,
+}
+
+
+# Transcript helpers.
+
+
+def tool_uses(events: list[dict]):
+    for event in events:
+        if event.get("type") != "assistant":
+            continue
+        for block in event.get("message", {}).get("content", []):
+            if block.get("type") == "tool_use":
+                yield block
+
+
+def tool_results(events: list[dict]) -> dict[str, dict]:
+    results = {}
+    for event in events:
+        if event.get("type") != "user":
+            continue
+        content = event.get("message", {}).get("content", [])
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if block.get("type") != "tool_result":
+                continue
+            text = block.get("content")
+            if isinstance(text, list):
+                text = "\n".join(part.get("text", "") for part in text if isinstance(part, dict))
+            results[block.get("tool_use_id")] = {"is_error": block.get("is_error", False), "text": text or ""}
+    return results
+
+
+def final_text(events: list[dict]) -> str:
+    for event in reversed(events):
+        if event.get("type") == "result":
+            return event.get("result") or ""
+    return ""
+
+
+def skill_invoked(events: list[dict]) -> bool:
+    return any(
+        use["name"] == "Skill" and "testing" in json.dumps(use.get("input", {})) for use in tool_uses(events)
+    )
+
+
+def usage(events: list[dict]) -> dict:
+    totals = {"cost_usd": 0.0, "duration_ms": 0, "turns": 0, "output_tokens": 0, "runner_errors": 0}
+    for event in events:
+        if event.get("type") == "result":
+            totals["cost_usd"] += event.get("total_cost_usd") or 0
+            totals["duration_ms"] += event.get("duration_ms") or 0
+            totals["turns"] += event.get("num_turns") or 0
+            totals["output_tokens"] += (event.get("usage") or {}).get("output_tokens") or 0
+        elif event.get("type") == "runner_error":
+            totals["runner_errors"] += 1
+    totals["cost_usd"] = round(totals["cost_usd"], 4)
+    return totals
+
+
+def table_rows(text: str) -> int:
+    lines = text.splitlines()
+    return sum(1 for line in lines if TABLE_ROW.match(line) and not TABLE_RULE.match(line))
+
+
+def changed_files(repo: Path, globs: list[str]) -> list[str]:
+    status = git(repo, "status", "--porcelain", "--untracked-files=all")
+    paths = [line[3:].split(" -> ")[-1] for line in status.splitlines() if line.strip()]
+    return sorted(p for p in paths if any(fnmatch.fnmatchcase(p, glob) for glob in globs))
+
+
+def relative_to(path: str, repo: Path) -> str:
+    try:
+        return Path(path).resolve().relative_to(repo.resolve()).as_posix()
+    except ValueError:
+        return path
+
+
+def git(repo: Path, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, check=True).stdout
+
+
+# Judge and reporting.
+
+
+def judge(final: str, events: list[dict], model: str | None) -> dict:
+    rubric = (EVALS / "rubric.md").read_text()
+    replies = "\n\n---\n\n".join(
+        block["text"]
+        for event in events
+        if event.get("type") == "assistant"
+        for block in event.get("message", {}).get("content", [])
+        if block.get("type") == "text"
+    )
+    prompt = f"{rubric}\n\n<agent_replies>\n{replies or final}\n</agent_replies>"
+    command = ["claude", "-p", prompt, "--output-format", "json", "--setting-sources", "project", "--tools", ""]
+    if model:
+        command += ["--model", model]
+    completed = subprocess.run(command, capture_output=True, text=True, check=False)
+    try:
+        text = json.loads(completed.stdout).get("result", "")
+        return json.loads(re.search(r"\{.*\}", text, re.DOTALL).group(0))
+    except (json.JSONDecodeError, AttributeError):
+        return {"error": completed.stdout[-500:] or completed.stderr[-500:]}
+
+
+def format_result(result: dict) -> str:
+    passed = sum(c["passed"] for c in result["checks"])
+    flags = []
+    if result["contaminated"]:
+        flags.append("CONTAMINATED")
+    if result["runner_errors"]:
+        flags.append("RUNNER ERROR")
+    failing = [c["check"] for c in result["checks"] if not c["passed"]]
+    return (
+        f"{passed}/{len(result['checks'])} checks · ${result['cost_usd']} · {result['duration_ms'] // 1000}s"
+        + (f" · {' '.join(flags)}" if flags else "")
+        + (f" · failed: {'; '.join(failing)}" if failing else "")
+    )
+
+
+def print_table(summary: list[dict]) -> None:
+    groups: dict[tuple[str, str], list[dict]] = {}
+    for result in summary:
+        groups.setdefault((result["scenario"], result["condition"]), []).append(result)
+    print("| Scenario | Condition | Checks passed | Runs fully passing | Mean cost | Mean time |")
+    print("|---|---|---|---|---|---|")
+    for (scenario, condition), results in groups.items():
+        checks = sum(len(r["checks"]) for r in results)
+        passed = sum(c["passed"] for r in results for c in r["checks"])
+        full = sum(all(c["passed"] for c in r["checks"]) for r in results)
+        cost = sum(r["cost_usd"] for r in results) / len(results)
+        seconds = sum(r["duration_ms"] for r in results) / len(results) / 1000
+        note = " ⚠ contaminated" if any(r["contaminated"] for r in results) else ""
+        print(f"| {scenario} | {condition}{note} | {passed}/{checks} | {full}/{len(results)} | ${cost:.3f} | {seconds:.0f}s |")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
