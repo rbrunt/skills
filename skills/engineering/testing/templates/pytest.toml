@@ -1,0 +1,13 @@
+# pytest and coverage settings. Merge into pyproject.toml.
+# No fail_under: progress is measured against the suite's earlier state.
+[tool.pytest.ini_options]
+addopts = ["--strict-markers", "--strict-config"]
+xfail_strict = true
+
+[tool.coverage.run]
+branch = true
+source = ["src"] # the project's own packages
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true

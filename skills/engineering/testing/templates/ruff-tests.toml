@@ -1,0 +1,9 @@
+# Ruff rules that catch test smells. Merge into pyproject.toml
+# (or into ruff.toml, dropping the "tool.ruff." prefix).
+[tool.ruff.lint]
+extend-select = [
+  "PT",      # pytest style: broad raises, composite asserts, asserts in except blocks
+  "B011",    # assert False
+  "B015",    # comparison whose result is thrown away
+  "PLR0124", # comparison of a value with itself
+]
