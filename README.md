@@ -18,6 +18,7 @@ npx skills@latest add rbrunt/skills
 - [git-commit](skills/engineering/git-commit/SKILL.md) — Write commit messages in my preferred style, grounded in the discussion behind the change.
 - [jira-status-nudge](skills/engineering/jira-status-nudge/SKILL.md) — Prompt me to keep Jira issue status aligned with work as it progresses.
 - [python-script](skills/engineering/python-script/SKILL.md) — Apply my conventions to standalone Python scripts, including PEP 723 dependencies and `uv`.
+- [testing](skills/engineering/testing/SKILL.md) — Agree a test plan before implementing, write behaviour-focused tests, and improve a suite's smells, coverage and mutation score, for Python and TypeScript.
 
 ### Productivity
 

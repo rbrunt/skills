@@ -1,0 +1,318 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""Flag candidate test smells in Python test files.
+
+Reads test_*.py and *_test.py files under each PATH (default: the current
+directory) and prints one line per finding:
+
+  path:line: CODE message [test name]
+
+\b
+  T001  test has no assertion
+  T002  tautology: both sides are the same, or a mock returns what it was told to
+  T003  assertion on a constant
+  T004  absence assertion (`<literal> not in`, `!= <literal>`, assert_not_called)
+  T005  change detector: asserts logs or recorded call sequences
+  T006  patches a module of this project (mock.patch / mocker.patch / monkeypatch)
+
+Each finding is a candidate for judgement, not a verdict. To keep a line on
+purpose, end it with a comment saying why:
+
+  assert "password" not in log_line  # testsmells: ignore[T004] secret must not leak
+
+`ignore` with no codes silences every code on that line.
+
+T006 needs the project's own top-level packages. They are guessed from
+packages and modules in ROOT and ROOT/src, and the [project] name in
+ROOT/pyproject.toml; --internal replaces the guess.
+
+Exits 1 when anything is found, 0 otherwise.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import re
+import sys
+import tomllib
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", "site-packages", ".tox", ".nox", "build", "dist"}
+IGNORE_RE = re.compile(r"#\s*testsmells:\s*ignore(?:\[([A-Z0-9,\s]+)\])?")
+ASSERTING_CALL_PREFIXES = ("assert", "check_", "verify_", "expect")
+PATCH_FUNCS = {"patch"}
+LOG_ATTRS = {"records", "record_tuples", "messages", "text"}
+CALL_SEQUENCE_ATTRS = {"call_args_list", "mock_calls", "method_calls"}
+CALL_SEQUENCE_METHODS = {"assert_has_calls"}
+
+
+@dataclass(frozen=True)
+class Finding:
+    path: str
+    line: int
+    code: str
+    message: str
+    test: str | None
+
+    def render(self) -> str:
+        where = f" [{self.test}]" if self.test else ""
+        return f"{self.path}:{self.line}: {self.code} {self.message}{where}"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="testsmells",
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("paths", nargs="*", default=["."], help="test files or directories")
+    parser.add_argument("--root", default=".", help="project root for guessing internal packages (default: .)")
+    parser.add_argument(
+        "--internal",
+        action="append",
+        metavar="PKG",
+        help="a top-level package of this project; repeatable; replaces the guess",
+    )
+    parser.add_argument("--format", choices=("text", "json"), default="text")
+    args = parser.parse_args(argv)
+
+    internal = set(args.internal) if args.internal else guess_internal(Path(args.root))
+    findings: list[Finding] = []
+    for path in iter_test_files([Path(p) for p in args.paths]):
+        findings.extend(check_file(path, internal))
+
+    if args.format == "json":
+        print(json.dumps({"internal": sorted(internal), "findings": [asdict(f) for f in findings]}, indent=2))
+    else:
+        for finding in findings:
+            print(finding.render())
+        if findings:
+            counts: dict[str, int] = {}
+            for finding in findings:
+                counts[finding.code] = counts.get(finding.code, 0) + 1
+            print("\n" + ", ".join(f"{code}: {n}" for code, n in sorted(counts.items())), file=sys.stderr)
+    return 1 if findings else 0
+
+
+def iter_test_files(paths: list[Path]):
+    for path in paths:
+        if path.is_file():
+            yield path
+        elif path.is_dir():
+            for child in sorted(path.rglob("*.py")):
+                if SKIP_DIRS.intersection(child.parts):
+                    continue
+                if child.name.startswith("test_") or child.name.endswith("_test.py"):
+                    yield child
+
+
+def guess_internal(root: Path) -> set[str]:
+    names: set[str] = set()
+    for base in (root, root / "src"):
+        if not base.is_dir():
+            continue
+        for child in base.iterdir():
+            if child.name in SKIP_DIRS or child.name.startswith(".") or child.name in {"tests", "test"}:
+                continue
+            if child.is_dir() and (child / "__init__.py").exists():
+                names.add(child.name)
+            elif base.name == "src" and child.suffix == ".py":
+                names.add(child.stem)
+    pyproject = root / "pyproject.toml"
+    if pyproject.exists():
+        try:
+            name = tomllib.loads(pyproject.read_text()).get("project", {}).get("name")
+        except tomllib.TOMLDecodeError:
+            name = None
+        if name:
+            names.add(re.sub(r"[-.]+", "_", name).lower())
+    return names
+
+
+def check_file(path: Path, internal: set[str]) -> list[Finding]:
+    source = path.read_text()
+    try:
+        tree = ast.parse(source, filename=str(path))
+    except SyntaxError as error:
+        return [Finding(str(path), error.lineno or 1, "E000", f"cannot parse: {error.msg}", None)]
+
+    checker = FileChecker(str(path), internal)
+    checker.visit(tree)
+    lines = source.splitlines()
+    findings = sorted(checker.findings, key=lambda f: (f.line, f.code))
+    return [f for f in findings if not ignored(f, lines)]
+
+
+def ignored(finding: Finding, lines: list[str]) -> bool:
+    if not 0 < finding.line <= len(lines):
+        return False
+    match = IGNORE_RE.search(lines[finding.line - 1])
+    if not match:
+        return False
+    codes = match.group(1)
+    return codes is None or finding.code in {c.strip() for c in codes.split(",")}
+
+
+class FileChecker(ast.NodeVisitor):
+    def __init__(self, path: str, internal: set[str]):
+        self.path = path
+        self.internal = internal
+        self.findings: list[Finding] = []
+        self.test: str | None = None
+        self.class_stack: list[str] = []
+
+    def add(self, node: ast.AST, code: str, message: str) -> None:
+        self.findings.append(Finding(self.path, getattr(node, "lineno", 1), code, message, self.test))
+
+    # Structure
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        self.class_stack.append(node.name)
+        self.generic_visit(node)
+        self.class_stack.pop()
+
+    def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        is_test = self.test is None and node.name.startswith("test") and all(
+            name.startswith("Test") for name in self.class_stack
+        )
+        if not is_test:
+            self.generic_visit(node)
+            return
+        self.test = node.name
+        if not has_assertion(node):
+            self.add(node, "T001", "test has no assertion")
+        self.check_mock_echo(node)
+        self.generic_visit(node)
+        self.test = None
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    # Assertions
+
+    def visit_Assert(self, node: ast.Assert) -> None:
+        self.check_expression(node, node.test)
+        self.generic_visit(node)
+
+    def check_expression(self, node: ast.AST, test: ast.expr) -> None:
+        if isinstance(test, ast.Constant):
+            if test.value:
+                self.add(node, "T003", "asserts a constant")
+            return
+        if references_log_capture(test):
+            self.add(node, "T005", "asserts captured logs; assert the outcome unless the log is the product")
+        if references_call_sequence(test):
+            self.add(node, "T005", "asserts a recorded call sequence; assert the outcome instead")
+        if not isinstance(test, ast.Compare) or len(test.ops) != 1:
+            return
+        left, op, right = test.left, test.ops[0], test.comparators[0]
+        if isinstance(left, ast.Constant) and isinstance(right, ast.Constant):
+            self.add(node, "T003", "compares two constants")
+        elif ast.dump(left) == ast.dump(right):
+            self.add(node, "T002", "compares an expression with itself")
+        elif isinstance(op, ast.NotIn) and isinstance(left, ast.Constant):
+            self.add(node, "T004", "absence assertion: does a real regression put this value there?")
+        elif isinstance(op, ast.NotEq) and is_literal(left, right):
+            self.add(node, "T004", "absence assertion: != a literal passes for almost any bug")
+
+    def visit_Call(self, node: ast.Call) -> None:
+        name = call_name(node)
+        if name in {"assertEqual", "assertIs", "assertEquals"} and len(node.args) >= 2:
+            if ast.dump(node.args[0]) == ast.dump(node.args[1]):
+                self.add(node, "T002", "compares an expression with itself")
+        elif name == "assertTrue" and node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value:
+            self.add(node, "T003", "asserts a constant")
+        elif name == "assertNotIn" and node.args and isinstance(node.args[0], ast.Constant):
+            self.add(node, "T004", "absence assertion: does a real regression put this value there?")
+        elif name == "assert_not_called":
+            self.add(node, "T004", "absence assertion: does any path under test reach this call?")
+        elif name == "assertLogs":
+            self.add(node, "T005", "asserts captured logs; assert the outcome unless the log is the product")
+        elif name in CALL_SEQUENCE_METHODS:
+            self.add(node, "T005", "asserts a recorded call sequence; assert the outcome instead")
+        self.check_patch(node, name)
+        self.generic_visit(node)
+
+    def check_patch(self, node: ast.Call, name: str | None) -> None:
+        target = None
+        if name in PATCH_FUNCS and node.args and isinstance(node.args[0], ast.Constant):
+            target = node.args[0].value
+        elif name == "setattr" and is_monkeypatch(node) and node.args and isinstance(node.args[0], ast.Constant):
+            target = node.args[0].value
+        if isinstance(target, str) and target.split(".")[0] in self.internal:
+            self.add(
+                node,
+                "T006",
+                f"patches this project's own code ({target}); unless it is an edge adapter, use the real thing or a fake",
+            )
+
+    def check_mock_echo(self, func: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        """Flag `m.return_value = X` followed by `assert m(...) == X`."""
+        configured: dict[str, str] = {}
+        for node in ast.walk(func):
+            if isinstance(node, ast.Assign) and len(node.targets) == 1:
+                target = node.targets[0]
+                if isinstance(target, ast.Attribute) and target.attr == "return_value":
+                    configured[ast.dump(target.value)] = ast.dump(node.value)
+        if not configured:
+            return
+        for node in ast.walk(func):
+            if not (isinstance(node, ast.Assert) and isinstance(node.test, ast.Compare) and len(node.test.ops) == 1):
+                continue
+            sides = (node.test.left, node.test.comparators[0])
+            for call, other in (sides, sides[::-1]):
+                if isinstance(call, ast.Call) and configured.get(ast.dump(call.func)) == ast.dump(other):
+                    self.add(node, "T002", "asserts a mock returns the value it was configured with")
+                    break
+
+
+def has_assertion(func: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for node in ast.walk(func):
+        if isinstance(node, ast.Assert):
+            return True
+        if isinstance(node, ast.Raise):
+            return True
+        if isinstance(node, ast.Call):
+            name = call_name(node)
+            if name and (name.startswith(ASSERTING_CALL_PREFIXES) or name in {"raises", "warns", "fail", "deprecated_call"}):
+                return True
+    return False
+
+
+def call_name(node: ast.Call) -> str | None:
+    if isinstance(node.func, ast.Name):
+        return node.func.id
+    if isinstance(node.func, ast.Attribute):
+        return node.func.attr
+    return None
+
+
+def is_monkeypatch(node: ast.Call) -> bool:
+    func = node.func
+    return isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "monkeypatch"
+
+
+def is_literal(left: ast.expr, right: ast.expr) -> bool:
+    return any(isinstance(side, ast.Constant) and side.value is not None for side in (left, right))
+
+
+def references_log_capture(expr: ast.expr) -> bool:
+    for node in ast.walk(expr):
+        if isinstance(node, ast.Attribute) and node.attr in LOG_ATTRS:
+            root = node.value
+            if isinstance(root, ast.Name) and root.id == "caplog":
+                return True
+    return False
+
+
+def references_call_sequence(expr: ast.expr) -> bool:
+    return any(isinstance(node, ast.Attribute) and node.attr in CALL_SEQUENCE_ATTRS for node in ast.walk(expr))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
